@@ -1,6 +1,5 @@
 import express from "express";
 import path from "path";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 
@@ -429,7 +428,8 @@ KESİN KURAL: Hedef dil ${langName} olduğundan, örnek cümle ve kelime kesinli
   });
 
   // Vite middleware setup
-  if (process.env.NODE_ENV !== "production") {
+  if (process.env.VERCEL !== "1" && process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
