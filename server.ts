@@ -19,16 +19,45 @@ function logAI(message: string): void {
   console.log(`[AI ${new Date().toISOString()}] ${message}`);
 }
 
+function getGeminiErrorStatus(error: any): number | undefined {
+  const status = Number(error?.status || error?.code || error?.error?.code);
+  return Number.isFinite(status) ? status : undefined;
+}
+
+function getGeminiUserMessage(error: any): string {
+  const status = getGeminiErrorStatus(error);
+  const errorText = String(error?.message || error);
+
+  if (error?.code === "MISSING_API_KEY") {
+    return "Vercel ortam değişkenlerinde GEMINI_API_KEY tanımlı değil. Vercel Project Settings > Environment Variables bölümüne ekleyip yeniden deploy edin.";
+  }
+  if (status === 429 || errorText.includes("RESOURCE_EXHAUSTED")) {
+    return "Gemini API kullanım kotası veya hız limiti dolmuş. Google AI Studio'da kota durumunu kontrol edin ve yenilenmesini bekleyin ya da billing ayarlayın.";
+  }
+  if (status === 401 || status === 403) {
+    return "Gemini API anahtarı geçersiz veya bu model için yetkili değil. Vercel'deki GEMINI_API_KEY değerini ve Google AI Studio erişimini kontrol edin.";
+  }
+  if (status === 503 || errorText.includes("UNAVAILABLE") || errorText.includes("high demand")) {
+    return "Gemini şu anda yoğun veya geçici olarak kullanılamıyor. Biraz sonra tekrar deneyin.";
+  }
+  if (errorText.includes("isteği") && errorText.includes("içinde yanıt vermedi")) {
+    return "Gemini isteği zaman aşımına uğradı. Biraz sonra tekrar deneyin.";
+  }
+  return "Gemini isteği başarısız oldu. Vercel Function Logs bölümündeki ayrıntıları kontrol edin.";
+}
+
 // Lazy initialization of Gemini client
 let aiClient: GoogleGenAI | null = null;
 function getGenAI(): GoogleGenAI {
   if (!aiClient) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
-      console.warn("GEMINI_API_KEY environment variable is not set.");
+      const error = new Error("GEMINI_API_KEY environment variable is not set.");
+      Object.assign(error, { code: "MISSING_API_KEY" });
+      throw error;
     }
     aiClient = new GoogleGenAI({
-      apiKey: apiKey || "",
+      apiKey,
       httpOptions: {
         headers: {
           "User-Agent": "aistudio-build",
@@ -48,6 +77,7 @@ async function callGeminiWithRetry(options: any, maxRetries = 1): Promise<any> {
     while (attempt < maxRetries) {
       const startedAt = Date.now();
       logAI(`İstek başladı | model=${model} | deneme=${attempt + 1}/${maxRetries}`);
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
       try {
         const ai = getGenAI();
         const request = ai.models.generateContent({
@@ -55,7 +85,7 @@ async function callGeminiWithRetry(options: any, maxRetries = 1): Promise<any> {
           model,
         });
         const timeout = new Promise<never>((_, reject) => {
-          setTimeout(() => reject(new Error(`Gemini ${model} isteği ${GEMINI_REQUEST_TIMEOUT_MS / 1000} saniye içinde yanıt vermedi.`)), GEMINI_REQUEST_TIMEOUT_MS);
+          timeoutId = setTimeout(() => reject(new Error(`Gemini ${model} isteği ${GEMINI_REQUEST_TIMEOUT_MS / 1000} saniye içinde yanıt vermedi.`)), GEMINI_REQUEST_TIMEOUT_MS);
         });
         const response = await Promise.race([request, timeout]);
         logAI(`Yanıt alındı | model=${model} | süre=${Date.now() - startedAt}ms`);
@@ -63,17 +93,23 @@ async function callGeminiWithRetry(options: any, maxRetries = 1): Promise<any> {
       } catch (err: any) {
         attempt++;
         const errStr = String(err?.message || err);
+        const status = getGeminiErrorStatus(err);
         const isTransient = 
+          status === 503 ||
           err?.status === "UNAVAILABLE" || 
           errStr.includes("503") || 
-          errStr.includes("high demand") ||
-          errStr.includes("RESOURCE_EXHAUSTED");
+          errStr.includes("high demand");
         
         if (isTransient && attempt < maxRetries) {
           const delay = attempt * 800;
           logAI(`Geçici hata | model=${model} | süre=${Date.now() - startedAt}ms | ${errStr} | ${delay}ms sonra tekrar deneniyor`);
           await new Promise((r) => setTimeout(r, delay));
           continue;
+        }
+
+        if (status === 429 || errStr.includes("RESOURCE_EXHAUSTED") || status === 401 || status === 403 || err?.code === "MISSING_API_KEY") {
+          logAI(`İstek devam ettirilmiyor | model=${model} | süre=${Date.now() - startedAt}ms | neden=${errStr}`);
+          throw err;
         }
         
         if (model !== modelsToTry[modelsToTry.length - 1]) {
@@ -83,6 +119,8 @@ async function callGeminiWithRetry(options: any, maxRetries = 1): Promise<any> {
         }
         logAI(`İstek başarısız | model=${model} | süre=${Date.now() - startedAt}ms | ${errStr}`);
         throw err;
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
       }
     }
   }
@@ -143,7 +181,12 @@ export async function createApp() {
 
   // Health check endpoint
   app.get("/api/health", (_req, res) => {
-    res.json({ status: "ok" });
+    res.json({
+      status: "ok",
+      aiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      primaryModel: PRIMARY_GEMINI_MODEL,
+      fallbackModels: FALLBACK_GEMINI_MODELS,
+    });
   });
 
   // AI Word Explain endpoint
@@ -197,8 +240,8 @@ Lütfen şu başlıklar altında son derece net, pedagojik ve estetik bir dille 
     } catch (error: any) {
       console.error("Gemini word explain error:", error);
       logAI(`word-explain hata | süre=${Date.now() - startedAt}ms`);
-      res.status(500).json({
-        error: "Yapay zeka kelime analizi yaparken bir hata oluştu.",
+      res.status(error?.code === "MISSING_API_KEY" ? 503 : getGeminiErrorStatus(error) || 500).json({
+        error: getGeminiUserMessage(error),
         details: error?.message || String(error),
       });
     }
@@ -314,8 +357,8 @@ KESİN KURAL: Hedef dil ${langName} olduğundan, örnek cümle ve kelime kesinli
     } catch (error: any) {
       console.error("Gemini generate-word-data error:", error);
       logAI(`generate-word-data hata | süre=${Date.now() - startedAt}ms`);
-      res.status(500).json({
-        error: "Yapay zeka ile kelime verileri oluşturulurken bir hata oluştu.",
+      res.status(error?.code === "MISSING_API_KEY" ? 503 : getGeminiErrorStatus(error) || 500).json({
+        error: getGeminiUserMessage(error),
         details: error?.message || String(error),
       });
     }
@@ -378,8 +421,8 @@ KESİN KURAL: Hedef dil ${langName} olduğundan, örnek cümle ve kelime kesinli
     } catch (error: any) {
       console.error("Gemini chat error:", error);
       logAI(`chat hata | süre=${Date.now() - startedAt}ms`);
-      res.status(500).json({
-        error: "Yapay zeka yanıt üretirken bir sorun yaşandı.",
+      res.status(error?.code === "MISSING_API_KEY" ? 503 : getGeminiErrorStatus(error) || 500).json({
+        error: getGeminiUserMessage(error),
         details: error?.message || String(error),
       });
     }
